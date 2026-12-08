@@ -83,8 +83,8 @@
 //
 // # Shutting down
 //
-// To nicely shutdown galog exposes the [Shutdown] function that will attempt
-// to write all the pending entries from all backends and force a flush (see
-// [Backend]'s Flush() function). When completed all previously registered
-// backends will also be unregistered.
+// To shut down cleanly, call [Shutdown]. It unregisters all backends, waits up
+// to the given timeout for the entries the backends already received, and then
+// calls each backend's Shutdown method (see [Backend]). With a zero or negative
+// timeout it only unregisters the backends.
 package galog

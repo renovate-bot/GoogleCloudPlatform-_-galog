@@ -16,6 +16,7 @@ package galog
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -627,6 +628,363 @@ func TestFlushFailure(t *testing.T) {
 
 	if bb.flushed {
 		t.Errorf("bb.flushed = true, want: false")
+	}
+}
+
+// slowBackend is a test backend with slow Log calls: each one takes logDelay
+// and, if release isn't nil, first waits until release is closed. It records
+// the calls it gets so that tests can check what was written before Shutdown
+// returned.
+type slowBackend struct {
+	id       string
+	config   Config
+	logDelay time.Duration
+	release  chan struct{}
+
+	mu sync.Mutex
+	// failures is the number of Log calls that fail before Log succeeds.
+	failures int
+	// calls lists the Log calls that returned and the Shutdown calls, in the
+	// order they happened.
+	calls []string
+	// shutdownErr is ctx.Err() as seen by the last Shutdown call.
+	shutdownErr error
+}
+
+func (sb *slowBackend) ID() string {
+	return sb.id
+}
+
+func (sb *slowBackend) Log(entry *LogEntry) error {
+	if sb.release != nil {
+		<-sb.release
+	}
+	time.Sleep(sb.logDelay)
+
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	if sb.failures > 0 {
+		sb.failures--
+		sb.calls = append(sb.calls, fmt.Sprintf("Log(%s) failed", entry.Message))
+		return errors.New("slowBackend error")
+	}
+	sb.calls = append(sb.calls, fmt.Sprintf("Log(%s)", entry.Message))
+	return nil
+}
+
+func (sb *slowBackend) Config() Config {
+	return sb.config
+}
+
+func (sb *slowBackend) Shutdown(ctx context.Context) error {
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	sb.calls = append(sb.calls, "Shutdown")
+	sb.shutdownErr = ctx.Err()
+	return nil
+}
+
+// recorded returns the calls the backend got so far.
+func (sb *slowBackend) recorded() []string {
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	return slices.Clone(sb.calls)
+}
+
+// lastShutdownErr returns ctx.Err() as seen by the backend's last Shutdown
+// call.
+func (sb *slowBackend) lastShutdownErr() error {
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	return sb.shutdownErr
+}
+
+func TestShutdownWritesInFlightEntries(t *testing.T) {
+	tests := []struct {
+		name      string
+		queueSize int
+		failures  int
+		messages  []string
+		wantCalls []string
+	}{
+		{
+			name:      "slow_log",
+			messages:  []string{"first", "last"},
+			wantCalls: []string{"Log(first)", "Log(last)", "Shutdown"},
+		},
+		{
+			// The failed entry goes to the retry queue, which Shutdown flushes.
+			name:      "failed_log_retried",
+			queueSize: 1,
+			failures:  1,
+			messages:  []string{"last"},
+			wantCalls: []string{"Log(last) failed", "Log(last)", "Shutdown"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tl := newTestLogger()
+			tl.SetLevel(InfoLevel)
+			sb := &slowBackend{
+				id:       "test-slow-backend",
+				config:   newBackendConfig(tc.queueSize),
+				logDelay: 50 * time.Millisecond,
+				failures: tc.failures,
+			}
+			tl.RegisterBackend(t.Context(), sb)
+			// Info returns once the backend has received the entry, before the
+			// backend writes it.
+			for _, msg := range tc.messages {
+				tl.Info(msg)
+			}
+
+			const timeout = 5 * time.Second
+			start := time.Now()
+			tl.Shutdown(timeout)
+			elapsed := time.Since(start)
+
+			if calls := sb.recorded(); !slices.Equal(calls, tc.wantCalls) {
+				t.Errorf("Shutdown(%v) returned with backend calls %q, want %q", timeout, calls, tc.wantCalls)
+			}
+			// Shutdown should return once the entries are written, not when the
+			// timeout expires. The bound is generous to avoid flakes.
+			if elapsed >= timeout/2 {
+				t.Errorf("Shutdown(%v) took %v, want less than %v", timeout, elapsed, timeout/2)
+			}
+		})
+	}
+}
+
+func TestShutdownWithStuckBackends(t *testing.T) {
+	tl := newTestLogger()
+	tl.SetLevel(InfoLevel)
+	// If Shutdown handled the backends one at a time, a healthy backend handled
+	// after a stuck one would get an expired context. Shutdown visits backends
+	// in map order, which for a small map is currently a rotation of insertion
+	// order (the spec doesn't promise this), so registering healthy and stuck
+	// backends alternately puts a healthy backend after a stuck one every time.
+	var healthy, stuck []*slowBackend
+	for i := range 2 {
+		h := &slowBackend{
+			id:       fmt.Sprintf("test-healthy-backend-%d", i),
+			config:   newBackendConfig(0),
+			logDelay: 50 * time.Millisecond,
+		}
+		s := &slowBackend{
+			id:      fmt.Sprintf("test-stuck-backend-%d", i),
+			config:  newBackendConfig(0),
+			release: make(chan struct{}),
+		}
+		t.Cleanup(func() { close(s.release) })
+		tl.RegisterBackend(t.Context(), h)
+		tl.RegisterBackend(t.Context(), s)
+		healthy = append(healthy, h)
+		stuck = append(stuck, s)
+	}
+	// Log a single entry: the stuck backends can't receive a second one.
+	tl.Info("last")
+
+	const timeout = 300 * time.Millisecond
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tl.Shutdown(timeout)
+	}()
+	// The bound is generous to avoid flakes.
+	select {
+	case <-done:
+	case <-time.After(10 * timeout):
+		t.Fatalf("Shutdown(%v) with stuck backends didn't return within %v", timeout, 10*timeout)
+	}
+
+	for _, h := range healthy {
+		if calls, want := h.recorded(), []string{"Log(last)", "Shutdown"}; !slices.Equal(calls, want) {
+			t.Errorf("Shutdown(%v) returned with %s calls %q, want %q", timeout, h.id, calls, want)
+		}
+		if err := h.lastShutdownErr(); err != nil {
+			t.Errorf("Shutdown(%v) called %s Shutdown with ctx.Err() = %v, want nil", timeout, h.id, err)
+		}
+	}
+	for _, s := range stuck {
+		if calls, want := s.recorded(), []string{"Shutdown"}; !slices.Equal(calls, want) {
+			t.Errorf("Shutdown(%v) returned with %s calls %q, want %q", timeout, s.id, calls, want)
+		}
+		if err := s.lastShutdownErr(); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("Shutdown(%v) called %s Shutdown with ctx.Err() = %v, want %v", timeout, s.id, err, context.DeadlineExceeded)
+		}
+	}
+}
+
+func TestShutdownWithExpiredTimeout(t *testing.T) {
+	tests := []struct {
+		name    string
+		timeout time.Duration
+	}{
+		{name: "zero", timeout: 0},
+		{name: "negative", timeout: -time.Second},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tl := newTestLogger()
+			tl.SetLevel(InfoLevel)
+			sb := &slowBackend{
+				id:      "test-stuck-backend",
+				config:  newBackendConfig(0),
+				release: make(chan struct{}),
+			}
+			t.Cleanup(func() { close(sb.release) })
+			tl.RegisterBackend(t.Context(), sb)
+			tl.Info("in-flight")
+
+			tl.Shutdown(tc.timeout)
+
+			if ids := tl.RegisteredBackendIDs(); len(ids) != 0 {
+				t.Errorf("Shutdown(%v) left backends %q registered, want none", tc.timeout, ids)
+			}
+			if calls := sb.recorded(); len(calls) != 0 {
+				t.Errorf("Shutdown(%v) returned with backend calls %q, want none", tc.timeout, calls)
+			}
+		})
+	}
+}
+
+func TestShutdownWithTinyTimeoutCallsBackendShutdown(t *testing.T) {
+	tl := newTestLogger()
+	sb := &slowBackend{id: "test-slow-backend", config: newBackendConfig(0)}
+	tl.RegisterBackend(t.Context(), sb)
+
+	// The timeout runs out before Shutdown reaches the backend, which must still
+	// get its Shutdown call, with an expired context.
+	tl.Shutdown(time.Nanosecond)
+
+	if calls, want := sb.recorded(), []string{"Shutdown"}; !slices.Equal(calls, want) {
+		t.Errorf("Shutdown(1ns) returned with backend calls %q, want %q", calls, want)
+	}
+	if err := sb.lastShutdownErr(); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Shutdown(1ns) called the backend's Shutdown with ctx.Err() = %v, want %v", err, context.DeadlineExceeded)
+	}
+}
+
+func TestFatalWritesEntryBeforeExit(t *testing.T) {
+	sb := &slowBackend{
+		id:       "test-slow-backend",
+		config:   newBackendConfig(0),
+		logDelay: 50 * time.Millisecond,
+	}
+	var callsAtExit []string
+	tl := newLogger(func() { callsAtExit = sb.recorded() })
+	// Fatal uses the retry frequency as its Shutdown timeout.
+	tl.SetQueueRetryFrequency(5 * time.Second)
+	tl.RegisterBackend(t.Context(), sb)
+
+	tl.Fatal("last")
+
+	if want := []string{"Log(last)", "Shutdown"}; !slices.Equal(callsAtExit, want) {
+		t.Errorf("Fatal(%q) exited with backend calls %q, want %q", "last", callsAtExit, want)
+	}
+}
+
+// hungRetryBackend fails its first Log call, so the logger queues the entry for
+// a retry, and blocks that retry until release is closed.
+type hungRetryBackend struct {
+	config Config
+	// retrying is closed when the retry starts. The logger holds the backend's
+	// retry queue lock until the retry returns.
+	retrying chan struct{}
+	release  chan struct{}
+
+	mu            sync.Mutex
+	logCalls      int
+	shutdownCalls int
+	shutdownErr   error
+}
+
+func (hb *hungRetryBackend) ID() string {
+	return "test-hung-retry-backend"
+}
+
+func (hb *hungRetryBackend) Log(entry *LogEntry) error {
+	hb.mu.Lock()
+	hb.logCalls++
+	call := hb.logCalls
+	hb.mu.Unlock()
+	switch call {
+	case 1:
+		return errors.New("hungRetryBackend error")
+	case 2:
+		close(hb.retrying)
+		<-hb.release
+	}
+	return nil
+}
+
+func (hb *hungRetryBackend) Config() Config {
+	return hb.config
+}
+
+func (hb *hungRetryBackend) Shutdown(ctx context.Context) error {
+	hb.mu.Lock()
+	defer hb.mu.Unlock()
+	hb.shutdownCalls++
+	hb.shutdownErr = ctx.Err()
+	return nil
+}
+
+// shutdownCallsAndErr returns how many times Shutdown was called and ctx.Err()
+// as seen by the last call.
+func (hb *hungRetryBackend) shutdownCallsAndErr() (int, error) {
+	hb.mu.Lock()
+	defer hb.mu.Unlock()
+	return hb.shutdownCalls, hb.shutdownErr
+}
+
+func TestShutdownWithHungRetry(t *testing.T) {
+	tests := []struct {
+		name string
+		// secondEntry logs another entry while the retry hangs, so the logger
+		// blocks on the retry queue lock while handling it.
+		secondEntry bool
+	}{
+		{name: "idle"},
+		{name: "blocked_queuing", secondEntry: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tl := newTestLogger()
+			tl.SetLevel(InfoLevel)
+			hb := &hungRetryBackend{
+				config:   newBackendConfig(10),
+				retrying: make(chan struct{}),
+				release:  make(chan struct{}),
+			}
+			t.Cleanup(func() { close(hb.release) })
+			tl.RegisterBackend(t.Context(), hb)
+
+			tl.Info("first")
+			<-hb.retrying
+			if tc.secondEntry {
+				tl.Info("second")
+			}
+
+			const timeout = 300 * time.Millisecond
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				tl.Shutdown(timeout)
+			}()
+			// The bound is generous to avoid flakes.
+			select {
+			case <-done:
+			case <-time.After(10 * timeout):
+				t.Fatalf("Shutdown(%v) with a hung retry didn't return within %v", timeout, 10*timeout)
+			}
+			if calls, err := hb.shutdownCallsAndErr(); calls != 1 || !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("Shutdown(%v) called the backend's Shutdown %d times, last with ctx.Err() = %v; want 1 call with %v", timeout, calls, err, context.DeadlineExceeded)
+			}
+		})
 	}
 }
 

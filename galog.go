@@ -66,7 +66,11 @@ type Backend interface {
 	Config() Config
 	// Shutdown performs shutdown operations for the backend service.
 	// The operations should include flushing the backend's backing log storage
-	// and closing the backend's logging service if applicable.
+	// and closing the backend's logging service if applicable. ctx may already
+	// be done when Shutdown is called. If the logger's shutdown timeout ran out
+	// while the backend's Log hung, Shutdown is called anyway: it can run while
+	// that Log call is still running, and Log can still be called with entries
+	// received earlier after Shutdown returns.
 	Shutdown(ctx context.Context) error
 }
 
@@ -104,6 +108,10 @@ type BackendQueue struct {
 	cancel func()
 	// bus is the channel used to enqueue a new log record/entry.
 	bus chan *LogEntry
+	// done is closed when runBackend returns, after both of its goroutines
+	// stopped. By then every entry read from bus was passed to the backend's
+	// Log or added to entries, and nothing else holds entriesMutex.
+	done chan struct{}
 	// backend points to the actual backend object.
 	backend Backend
 }
@@ -256,7 +264,18 @@ func UnregisterBackend(backend Backend) {
 	defaultLogger.UnregisterBackend(backend)
 }
 
-// Shutdown shuts down the default logger.
+// Shutdown shuts down the default logger. It unregisters all backends, so
+// later logging calls are no-ops. Then, for up to timeout, it waits for each
+// backend to finish the entries it already received and tries to write the
+// entries queued for a retry, handling backends in parallel. Finally it calls
+// each backend's Shutdown, with an expired context if the timeout ran out
+// while waiting on that backend.
+//
+// If timeout is zero or negative, Shutdown only unregisters the backends.
+// Shutdown can return after timeout if a backend's Log blocks while Shutdown
+// writes the queued entries, or if a backend's Shutdown blocks. It can also
+// block before the timeout starts if another goroutine's logging call is stuck
+// handing an entry to a backend whose Log hangs.
 func Shutdown(timeout time.Duration) {
 	defaultLogger.Shutdown(timeout)
 }
@@ -567,15 +586,7 @@ func (lg *logger) UnregisterBackend(backend Backend) {
 	}
 }
 
-// Shutdown shuts down the logger. It unregisters all previously registered
-// backends. Tries to flush out any pending enqueued entries for a period
-// provided by the caller with timeout parameter.
-//
-// Any pending write in the backing storage of a backend will be flushed - the
-// backend implementation's Flush() operation will be called.
-//
-// After calling Shutdown() all logging calls (i.e. Errorf(), Infof()) will be
-// no-op (as no backends will left registered after that).
+// Shutdown shuts down the logger as described in the package-level [Shutdown].
 func (lg *logger) Shutdown(timeout time.Duration) {
 	var backends []*BackendQueue
 
@@ -590,19 +601,39 @@ func (lg *logger) Shutdown(timeout time.Duration) {
 		lg.UnregisterBackend(queue.backend)
 	}
 
+	// With a zero or negative timeout, only unregister the backends. Don't call
+	// their Shutdown methods, which could block.
+	if timeout <= 0 {
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	// Flush any pending writes.
+	var wg sync.WaitGroup
 	for _, queue := range backends {
-		if ctx.Err() != nil {
-			break
-		}
+		wg.Go(func() { lg.shutdownBackend(ctx, queue) })
+	}
+	wg.Wait()
+}
+
+// shutdownBackend waits until the backend's goroutines stop (see done), or
+// until ctx is done. If time remains, it then tries to flush the enqueued
+// entries. Finally it shuts the backend down.
+func (lg *logger) shutdownBackend(ctx context.Context, queue *BackendQueue) {
+	select {
+	case <-queue.done:
+	case <-ctx.Done():
+	}
+	// ctx.Err() == nil means done closed, so the backend's goroutines stopped
+	// and nothing else holds entriesMutex. Otherwise one of them may still hold
+	// it, for example in a retry that hangs, so skip the flush.
+	if ctx.Err() == nil {
 		queue.entriesMutex.Lock()
 		lg.flushEnqueuedEntriesLocked(ctx, queue)
 		queue.entriesMutex.Unlock()
-		queue.backend.Shutdown(ctx)
 	}
+	queue.backend.Shutdown(ctx)
 }
 
 // RegisterBackend inserts/registers a backend implementation.
@@ -611,6 +642,7 @@ func (lg *logger) RegisterBackend(ctx context.Context, backend Backend) {
 	backendQueue := &BackendQueue{
 		cancel:  cancel,
 		bus:     make(chan *LogEntry),
+		done:    make(chan struct{}),
 		backend: backend,
 	}
 	backendQueue.entriesCond = sync.NewCond(&backendQueue.entriesMutex)
@@ -637,6 +669,7 @@ func (lg *logger) RegisteredBackendIDs() []string {
 // backend or ultimately enqueuing it. Each registered backend will have its own
 // enqueuing managing go routine.
 func (lg *logger) runBackend(ctx context.Context, backend Backend, bq *BackendQueue) {
+	defer close(bq.done)
 	// enqueue guarantees the max size of the entry queue.
 	enqueue := func(force bool, config Config, item *LogEntry) bool {
 		bq.entriesMutex.Lock()
@@ -696,7 +729,14 @@ func (lg *logger) runBackend(ctx context.Context, backend Backend, bq *BackendQu
 	// Runs the entry enqueueing and backend unregistration.
 	go func() {
 		defer wg.Done()
-		defer bq.entriesCond.Signal()
+		// Wake the queue goroutine so that it sees ctx is done. Signaling with
+		// entriesMutex held keeps the wakeup from landing between that
+		// goroutine's ctx check and its Wait, where it would be lost.
+		defer func() {
+			bq.entriesMutex.Lock()
+			bq.entriesCond.Signal()
+			bq.entriesMutex.Unlock()
+		}()
 		for {
 			select {
 			// Context cancelation handling.
